@@ -47,7 +47,8 @@ async function connect(shop){
 async function start(shop,phone){
  let link=links.get(shop);
  if(link?.status==='connected')return view(link);
- if(!link||link.status==='disconnected'){link=await connect(shop);await changed(link,20000);}
+ // A try that failed half way leaves no socket behind: start again from nothing.
+ if(!link||!link.sock||link.status==='disconnected'){links.delete(shop);try{link=await connect(shop);}catch(error){links.delete(shop);throw error;}await changed(link,20000);}
  else if(!link.qr)await changed(link,15000);
  // With one phone only, its own screen cannot be scanned: WhatsApp gives a code to type instead.
  if(phone&&!link.registered&&link.sock)return {status:'code',code:await link.sock.requestPairingCode(phone)};
