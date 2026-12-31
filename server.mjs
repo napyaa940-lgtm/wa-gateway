@@ -6,9 +6,13 @@ import makeWASocket,{DisconnectReason,makeCacheableSignalKeyStore,Browsers} from
 import pino from 'pino';
 import QRCode from 'qrcode';
 import {db,useDbAuth,dropAuth} from './db.mjs';
+import {createOtp} from './otp.mjs';
 
 const port=Number(process.env.PORT)||3000,serverId=process.env.SERVER_ID||'s1',logger=pino({level:process.env.LOG_LEVEL||'silent'});
 const links=new Map(); // shop → {sock,status,number,qr,tries,waiters}
+// ROLE=otp: this server only sends our own login codes, from one number kept under this fixed id.
+const otpRole=process.env.ROLE==='otp',OTP_ID='00000000-0000-4000-8000-0000000000ff';
+const otp=otpRole?createOtp({getLink:()=>links.get(OTP_ID),token:process.env.OTP_SEND_TOKEN}):null;
 const now=()=>new Date().toISOString();
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const view=link=>({status:link?.status||'disconnected',number:link?.number||null,qr:link?.qr||null});
@@ -105,10 +109,17 @@ http.createServer(async(req,res)=>{
  try{
   const path=req.url.split('?')[0];
   if(path==='/'||path==='/health')return reply(200,{ok:true,service:'cafecrust-wa',upSeconds:Math.round((Date.now()-started)/1000),linked:[...links.values()].filter(l=>l.status==='connected').length,memoryMB:Math.round(process.memoryUsage().rss/1048576)});
+  if(otp&&req.method==='GET'&&path==='/get-status')return reply(...otp.status(new URL(req.url,'http://x').searchParams.get('jId')));
+  if(otp&&req.method==='POST'&&path==='/send-otp'){
+   let text='';for await(const part of req){text+=part;if(text.length>8000)return reply(413,{error:'invalid_request'});}
+   let body;try{body=JSON.parse(text||'{}');}catch{return reply(400,{error:'invalid_request'});}
+   return reply(...await otp.send({authorization:req.headers.authorization,body,jId:new URL(req.url,'http://x').searchParams.get('jId')??undefined}));
+  }
   if(!process.env.GATEWAY_KEY||!same(req.headers['x-gateway-key']||'',process.env.GATEWAY_KEY))return reply(401,{error:'Not allowed'});
   if(req.method==='POST'&&path==='/run'){run();return reply(200,{ok:true});}
   const match=path.match(/^\/sessions\/([0-9a-f-]{36})(\/start|\/logout)?$/);if(!match)return reply(404,{error:'Not found'});
   const [,shop,action]=match;
+  if(otpRole!==(shop===OTP_ID))return reply(403,{error:'Not for this server'});
   if(req.method==='GET'&&!action)return reply(200,view(links.get(shop)));
   if(req.method==='POST'&&action==='/logout'){await logout(shop);return reply(200,{ok:true});}
   if(req.method==='POST'&&action==='/start'){const parts=[];for await(const part of req){parts.push(part);if(parts.length>20)break;}const body=JSON.parse(Buffer.concat(parts).toString()||'{}');return reply(200,await start(shop,String(body.phone||'').replace(/\D/g,'')));}
@@ -116,6 +127,7 @@ http.createServer(async(req,res)=>{
  }catch(error){console.warn('request failed',error.message);reply(500,{error:'WhatsApp server error'});}
 }).listen(port,'0.0.0.0',async()=>{
  console.log('cafecrust-wa '+serverId+' on '+port);
+ if(otpRole){try{if((await useDbAuth(OTP_ID)).state.creds.me)await connect(OTP_ID);}catch(error){console.warn('start-up:',error.message);}return;}
  // After a restart or sleep, link again every cafe of this server that was linked.
  try{await tidy();for(const row of await db('wa_sessions?server_id=eq.'+serverId+'&status=in.(connected,connecting)&select=shop_id')){await connect(row.shop_id).catch(e=>console.warn('restore failed',e.message));await wait(1500);}}
  catch(error){console.warn('start-up:',error.message);}
