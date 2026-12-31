@@ -60,7 +60,6 @@ async function logout(shop){
  await dropAuth(shop);
 }
 
-let working=false;
 const patch=(id,body,filter='')=>db('wa_jobs?id=eq.'+id+filter,{method:'PATCH',prefer:'return=representation',body:{...body,updated_at:now()}});
 async function send(job){
  const [mine]=await patch(job.id,{status:'sending',attempts:job.attempts+1},'&status=eq.waiting');if(!mine)return;
@@ -79,16 +78,18 @@ async function send(job){
   else await patch(mine.id,{status:'waiting',next_try:new Date(Date.now()+mine.attempts*30000).toISOString()});
  }
 }
-async function run(){
- if(working)return;working=true;
+// Each cafe has its own line, so one cafe's bills never wait behind another's.
+const busy=new Set();
+async function drain(shop){
+ if(busy.has(shop))return;busy.add(shop);
  try{
-  const ready=[...links].filter(([,l])=>l.status==='connected').map(([shop])=>shop);
-  if(!ready.length)return;
-  const jobs=await db('wa_jobs?status=eq.waiting&next_try=lte.'+now()+'&shop_id=in.('+ready.join(',')+')&order=id&limit=10');
-  for(const job of jobs){await send(job);await wait(3000+Math.random()*3000);} // a gap between bills, as a person would
+  for(let jobs;(jobs=await db('wa_jobs?status=eq.waiting&next_try=lte.'+now()+'&shop_id=eq.'+shop+'&order=id&limit=10')).length&&links.get(shop)?.status==='connected';){
+   for(const job of jobs){if(links.get(shop)?.status!=='connected')break;await send(job);await wait(3000+Math.random()*3000);} // a gap between one cafe's bills, as a person would
+  }
  }catch(error){console.warn('queue:',error.message);}
- finally{working=false;}
+ finally{busy.delete(shop);}
 }
+function run(){for(const [shop,link] of links)if(link.status==='connected')drain(shop);}
 async function tidy(){
  const before=ms=>new Date(Date.now()-ms).toISOString();
  await db('wa_jobs?status=eq.sending&updated_at=lt.'+before(120000),{method:'PATCH',body:{status:'check',error:'Not confirmed. Check WhatsApp before sending again.',pdf:null}});
@@ -103,7 +104,7 @@ http.createServer(async(req,res)=>{
  const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
  try{
   const path=req.url.split('?')[0];
-  if(path==='/'||path==='/health')return reply(200,{ok:true,service:'cafecrust-wa',upSeconds:Math.round((Date.now()-started)/1000)});
+  if(path==='/'||path==='/health')return reply(200,{ok:true,service:'cafecrust-wa',upSeconds:Math.round((Date.now()-started)/1000),linked:[...links.values()].filter(l=>l.status==='connected').length,memoryMB:Math.round(process.memoryUsage().rss/1048576)});
   if(!process.env.GATEWAY_KEY||!same(req.headers['x-gateway-key']||'',process.env.GATEWAY_KEY))return reply(401,{error:'Not allowed'});
   if(req.method==='POST'&&path==='/run'){run();return reply(200,{ok:true});}
   const match=path.match(/^\/sessions\/([0-9a-f-]{36})(\/start|\/logout)?$/);if(!match)return reply(404,{error:'Not found'});
