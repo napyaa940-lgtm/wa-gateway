@@ -1,0 +1,121 @@
+// CafeCrust WhatsApp gateway: one WhatsApp link per cafe, and the bill queue of the cafes on this server.
+// Messages are never read or stored: only the login (encrypted) and the bills waiting to go.
+import http from 'node:http';
+import crypto from 'node:crypto';
+import makeWASocket,{DisconnectReason,makeCacheableSignalKeyStore,Browsers} from 'baileys';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import {db,useDbAuth,dropAuth} from './db.mjs';
+
+const port=Number(process.env.PORT)||3000,serverId=process.env.SERVER_ID||'s1',logger=pino({level:process.env.LOG_LEVEL||'silent'});
+const links=new Map(); // shop → {sock,status,number,qr,tries,waiters}
+const now=()=>new Date().toISOString();
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const view=link=>({status:link?.status||'disconnected',number:link?.number||null,qr:link?.qr||null});
+function set(shop,link,status){
+ link.status=status;for(const done of link.waiters.splice(0))done();
+ db('wa_sessions?shop_id=eq.'+shop,{method:'PATCH',body:{status,number:link.number||null,updated_at:now()}}).catch(e=>console.warn('status not saved',e.message));
+}
+const changed=(link,ms)=>new Promise(done=>{link.waiters.push(done);setTimeout(done,ms);});
+
+async function connect(shop){
+ let link=links.get(shop);
+ if(!link){link={status:'connecting',waiters:[],tries:0};links.set(shop,link);}
+ const {state,saveCreds}=await useDbAuth(shop);
+ const sock=makeWASocket({auth:{creds:state.creds,keys:makeCacheableSignalKeyStore(state.keys,logger)},logger,browser:Browsers.ubuntu('CafeCrust'),
+  // Kept light: no old chats, no history, not shown as online.
+  syncFullHistory:false,shouldSyncHistoryMessage:()=>false,markOnlineOnConnect:false,generateHighQualityLinkPreview:false,
+  shouldIgnoreJid:jid=>/@(g\.us|broadcast|newsletter)$/.test(jid)});
+ link.sock=sock;link.registered=!!state.creds.me;
+ sock.ev.on('creds.update',()=>saveCreds().catch(e=>console.warn('login not saved',e.message)));
+ sock.ev.on('connection.update',async({connection,lastDisconnect,qr})=>{
+  if(link.sock!==sock)return;
+  if(qr){link.qr=await QRCode.toDataURL(qr,{margin:1,width:360});set(shop,link,'scan');}
+  if(connection==='open'){link.qr=null;link.tries=0;link.registered=true;link.number=sock.user?.id?.split(/[:@]/)[0]||null;set(shop,link,'connected');console.log('connected',shop.slice(0,8));}
+  if(connection==='close'){
+   const code=lastDisconnect?.error?.output?.statusCode;link.qr=null;console.log('closed',shop.slice(0,8),code);
+   if(code===DisconnectReason.loggedOut){await dropAuth(shop).catch(()=>{});link.number=null;set(shop,link,'disconnected');links.delete(shop);return;}
+   // Opened somewhere else, or a QR nobody scanned: stop, do not fight or loop.
+   if(code===DisconnectReason.connectionReplaced||(!state.creds.me&&code!==DisconnectReason.restartRequired)){set(shop,link,'disconnected');links.delete(shop);return;}
+   set(shop,link,'connecting');
+   const delay=code===DisconnectReason.restartRequired?0:Math.min(60000,2000*2**link.tries++);
+   setTimeout(()=>{if(links.get(shop)===link&&link.sock===sock)connect(shop).catch(e=>console.warn('reconnect failed',e.message));},delay);
+  }
+ });
+ return link;
+}
+async function start(shop,phone){
+ let link=links.get(shop);
+ if(link?.status==='connected')return view(link);
+ if(!link||link.status==='disconnected'){link=await connect(shop);await changed(link,20000);}
+ else if(!link.qr)await changed(link,15000);
+ // With one phone only, its own screen cannot be scanned: WhatsApp gives a code to type instead.
+ if(phone&&!link.registered&&link.sock)return {status:'code',code:await link.sock.requestPairingCode(phone)};
+ return view(link);
+}
+async function logout(shop){
+ const link=links.get(shop);links.delete(shop);
+ if(link?.sock){const sock=link.sock;link.sock=null;await sock.logout().catch(()=>{});sock.end(undefined);}
+ await dropAuth(shop);
+}
+
+let working=false;
+const patch=(id,body,filter='')=>db('wa_jobs?id=eq.'+id+filter,{method:'PATCH',prefer:'return=representation',body:{...body,updated_at:now()}});
+async function send(job){
+ const [mine]=await patch(job.id,{status:'sending',attempts:job.attempts+1},'&status=eq.waiting');if(!mine)return;
+ const link=links.get(mine.shop_id);let sending=false;
+ try{
+  const [found]=await link.sock.onWhatsApp(mine.to_number);
+  if(!found?.exists)return await patch(mine.id,{status:'failed',error:'This number is not on WhatsApp.',pdf:null});
+  sending=true;
+  await link.sock.sendMessage(found.jid,{document:Buffer.from(mine.pdf,'base64'),mimetype:'application/pdf',fileName:mine.file_name,caption:mine.caption});
+  await patch(mine.id,{status:'sent',pdf:null,error:null,to_number:'••••'+mine.to_number.slice(-4)});
+ }catch(error){
+  console.warn('send failed',mine.id,error.message);
+  // Once it may have left, it is never sent again by itself: the cafe checks WhatsApp.
+  if(sending)await patch(mine.id,{status:'check',error:'Not confirmed. Check WhatsApp before sending again.',pdf:null});
+  else if(mine.attempts>=5)await patch(mine.id,{status:'failed',error:'Could not send.',pdf:null});
+  else await patch(mine.id,{status:'waiting',next_try:new Date(Date.now()+mine.attempts*30000).toISOString()});
+ }
+}
+async function run(){
+ if(working)return;working=true;
+ try{
+  const ready=[...links].filter(([,l])=>l.status==='connected').map(([shop])=>shop);
+  if(!ready.length)return;
+  const jobs=await db('wa_jobs?status=eq.waiting&next_try=lte.'+now()+'&shop_id=in.('+ready.join(',')+')&order=id&limit=10');
+  for(const job of jobs){await send(job);await wait(3000+Math.random()*3000);} // a gap between bills, as a person would
+ }catch(error){console.warn('queue:',error.message);}
+ finally{working=false;}
+}
+async function tidy(){
+ const before=ms=>new Date(Date.now()-ms).toISOString();
+ await db('wa_jobs?status=eq.sending&updated_at=lt.'+before(120000),{method:'PATCH',body:{status:'check',error:'Not confirmed. Check WhatsApp before sending again.',pdf:null}});
+ // A bill that could not go for a day is not sent late by surprise.
+ await db('wa_jobs?status=eq.waiting&updated_at=lt.'+before(86400000),{method:'PATCH',body:{status:'failed',error:'WhatsApp was not connected.',pdf:null}});
+ await db('wa_jobs?updated_at=lt.'+before(30*86400000),{method:'DELETE'});
+}
+
+const same=(a,b)=>{const h=v=>crypto.createHash('sha256').update(String(v)).digest();return crypto.timingSafeEqual(h(a),h(b));};
+const started=Date.now();
+http.createServer(async(req,res)=>{
+ const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
+ try{
+  const path=req.url.split('?')[0];
+  if(path==='/'||path==='/health')return reply(200,{ok:true,service:'cafecrust-wa',upSeconds:Math.round((Date.now()-started)/1000)});
+  if(!process.env.GATEWAY_KEY||!same(req.headers['x-gateway-key']||'',process.env.GATEWAY_KEY))return reply(401,{error:'Not allowed'});
+  if(req.method==='POST'&&path==='/run'){run();return reply(200,{ok:true});}
+  const match=path.match(/^\/sessions\/([0-9a-f-]{36})(\/start|\/logout)?$/);if(!match)return reply(404,{error:'Not found'});
+  const [,shop,action]=match;
+  if(req.method==='GET'&&!action)return reply(200,view(links.get(shop)));
+  if(req.method==='POST'&&action==='/logout'){await logout(shop);return reply(200,{ok:true});}
+  if(req.method==='POST'&&action==='/start'){const parts=[];for await(const part of req){parts.push(part);if(parts.length>20)break;}const body=JSON.parse(Buffer.concat(parts).toString()||'{}');return reply(200,await start(shop,String(body.phone||'').replace(/\D/g,'')));}
+  reply(404,{error:'Not found'});
+ }catch(error){console.warn('request failed',error.message);reply(500,{error:'WhatsApp server error'});}
+}).listen(port,'0.0.0.0',async()=>{
+ console.log('cafecrust-wa '+serverId+' on '+port);
+ // After a restart or sleep, link again every cafe of this server that was linked.
+ try{await tidy();for(const row of await db('wa_sessions?server_id=eq.'+serverId+'&status=in.(connected,connecting)&select=shop_id')){await connect(row.shop_id).catch(e=>console.warn('restore failed',e.message));await wait(1500);}}
+ catch(error){console.warn('start-up:',error.message);}
+ setInterval(run,15000);setInterval(()=>tidy().catch(()=>{}),3600000);
+});
