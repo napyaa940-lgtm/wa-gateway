@@ -4,7 +4,6 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import makeWASocket,{DisconnectReason,makeCacheableSignalKeyStore,Browsers} from 'baileys';
 import pino from 'pino';
-import QRCode from 'qrcode';
 import {db,useDbAuth,dropAuth} from './db.mjs';
 import {createOtp} from './otp.mjs';
 
@@ -28,13 +27,13 @@ async function connect(shop){
  const {state,saveCreds}=await useDbAuth(shop);
  const sock=makeWASocket({auth:{creds:state.creds,keys:makeCacheableSignalKeyStore(state.keys,logger)},logger,browser:Browsers.ubuntu('CafeCrust'),
   // Kept light: no old chats, no history, not shown as online.
-  syncFullHistory:false,shouldSyncHistoryMessage:()=>false,markOnlineOnConnect:false,generateHighQualityLinkPreview:false,
+  syncFullHistory:false,shouldSyncHistoryMessage:()=>false,markOnlineOnConnect:false,generateHighQualityLinkPreview:false,emitOwnEvents:false,fireInitQueries:false,
   shouldIgnoreJid:jid=>/@(g\.us|broadcast|newsletter)$/.test(jid)});
  link.sock=sock;link.registered=!!state.creds.me;
  sock.ev.on('creds.update',()=>saveCreds().catch(e=>console.warn('login not saved',e.message)));
  sock.ev.on('connection.update',async({connection,lastDisconnect,qr})=>{
   if(link.sock!==sock)return;
-  if(qr){link.qr=await QRCode.toDataURL(qr,{margin:1,width:360});set(shop,link,'scan');}
+  if(qr){const {default:QRCode}=await import('qrcode');link.qr=await QRCode.toDataURL(qr,{margin:1,width:360});set(shop,link,'scan');}
   if(connection==='open'){link.qr=null;link.tries=0;link.registered=true;link.number=sock.user?.id?.split(/[:@]/)[0]||null;set(shop,link,'connected');console.log('connected',shop.slice(0,8));}
   if(connection==='close'){
    const code=lastDisconnect?.error?.output?.statusCode;link.qr=null;console.log('closed',shop.slice(0,8),code);
@@ -65,14 +64,23 @@ async function logout(shop){
 }
 
 const patch=(id,body,filter='')=>db('wa_jobs?id=eq.'+id+filter,{method:'PATCH',prefer:'return=representation',body:{...body,updated_at:now()}});
+// A number looked up once is remembered, so the next bill to the same guest skips the question to WhatsApp.
+const known=new Map();
+async function jidOf(sock,number){
+ if(known.has(number))return known.get(number);
+ const [found]=await sock.onWhatsApp(number);if(!found?.exists)return null;
+ if(known.size>=300)known.delete(known.keys().next().value);
+ known.set(number,found.jid);return found.jid;
+}
 async function send(job){
- const [mine]=await patch(job.id,{status:'sending',attempts:job.attempts+1},'&status=eq.waiting');if(!mine)return;
+ const [mine]=await patch(job.id,{status:'sending',attempts:job.attempts+1},'&status=eq.waiting');if(!mine)return false;
  const link=links.get(mine.shop_id);let sending=false;
  try{
-  const [found]=await link.sock.onWhatsApp(mine.to_number);
-  if(!found?.exists)return await patch(mine.id,{status:'failed',error:'This number is not on WhatsApp.',pdf:null});
+  const jid=await jidOf(link.sock,mine.to_number);
+  if(!jid){await patch(mine.id,{status:'failed',error:'This number is not on WhatsApp.',pdf:null});return false;}
   sending=true;
-  await link.sock.sendMessage(found.jid,{document:Buffer.from(mine.pdf,'base64'),mimetype:'application/pdf',fileName:mine.file_name,caption:mine.caption});
+  // With a file it is a bill; without one it is the owner's own message.
+  await link.sock.sendMessage(jid,mine.pdf?{document:Buffer.from(mine.pdf,'base64'),mimetype:'application/pdf',fileName:mine.file_name,caption:mine.caption}:{text:mine.caption});
   await patch(mine.id,{status:'sent',pdf:null,error:null,to_number:'••••'+mine.to_number.slice(-4)});
  }catch(error){
   console.warn('send failed',mine.id,error.message);
@@ -81,15 +89,25 @@ async function send(job){
   else if(mine.attempts>=5)await patch(mine.id,{status:'failed',error:'Could not send.',pdf:null});
   else await patch(mine.id,{status:'waiting',next_try:new Date(Date.now()+mine.attempts*30000).toISOString()});
  }
+ return sending;
 }
-// Each cafe has its own line, so one cafe's bills never wait behind another's.
-const busy=new Set();
+// Each cafe has its own line, so one cafe's bills never wait behind another's. The first goes at once;
+// only a bill that follows closely is held a moment, as a person would.
+const busy=new Set(),again=new Set(),lastSent=new Map();
 async function drain(shop){
- if(busy.has(shop))return;busy.add(shop);
+ if(busy.has(shop)){again.add(shop);return;}
+ busy.add(shop);
  try{
-  for(let jobs;(jobs=await db('wa_jobs?status=eq.waiting&next_try=lte.'+now()+'&shop_id=eq.'+shop+'&order=id&limit=10')).length&&links.get(shop)?.status==='connected';){
-   for(const job of jobs){if(links.get(shop)?.status!=='connected')break;await send(job);await wait(3000+Math.random()*3000);} // a gap between one cafe's bills, as a person would
-  }
+  do{
+   again.delete(shop);
+   for(let jobs;links.get(shop)?.status==='connected'&&(jobs=await db('wa_jobs?status=eq.waiting&next_try=lte.'+now()+'&shop_id=eq.'+shop+'&order=id&limit=10')).length;){
+    for(const job of jobs){
+     if(links.get(shop)?.status!=='connected')break;
+     const gap=(lastSent.get(shop)||0)+2000+Math.random()*1500-Date.now();if(gap>0)await wait(gap);
+     if(await send(job))lastSent.set(shop,Date.now());
+    }
+   }
+  }while(again.has(shop));
  }catch(error){console.warn('queue:',error.message);}
  finally{busy.delete(shop);}
 }
