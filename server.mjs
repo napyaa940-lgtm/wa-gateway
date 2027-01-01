@@ -25,7 +25,8 @@ async function connect(shop){
   // Kept light: no old chats, no history, not shown as online.
   syncFullHistory:false,shouldSyncHistoryMessage:()=>false,markOnlineOnConnect:false,generateHighQualityLinkPreview:false,emitOwnEvents:false,fireInitQueries:false,
   shouldIgnoreJid:jid=>/@(g\.us|broadcast|newsletter)$/.test(jid)});
- link.sock=sock;link.registered=!!state.creds.me;
+ // "account" is set only once a phone has really linked.
+ link.sock=sock;link.registered=!!state.creds.account;
  sock.ev.on('creds.update',()=>saveCreds().catch(e=>console.warn('login not saved',e.message)));
  sock.ev.on('connection.update',async({connection,lastDisconnect,qr})=>{
   if(link.sock!==sock)return;
@@ -33,9 +34,12 @@ async function connect(shop){
   if(connection==='open'){link.qr=null;link.tries=0;link.registered=true;link.number=sock.user?.id?.split(/[:@]/)[0]||null;set(shop,link,'connected');console.log('connected',shop.slice(0,8));}
   if(connection==='close'){
    const code=lastDisconnect?.error?.output?.statusCode;link.qr=null;console.log('closed',shop.slice(0,8),code);
-   if(code===DisconnectReason.loggedOut){await dropAuth(shop).catch(()=>{});link.number=null;set(shop,link,'disconnected');links.delete(shop);return;}
+   // A login WhatsApp no longer accepts is thrown away, so the next Connect shows a fresh QR.
+   // 500 is also what a passing stream error looks like, so it counts only when it keeps happening.
+   const dead=[DisconnectReason.loggedOut,DisconnectReason.forbidden,DisconnectReason.multideviceMismatch].includes(code)||code===DisconnectReason.badSession&&link.tries>=4;
+   if(dead){await dropAuth(shop).catch(()=>{});link.number=null;set(shop,link,'disconnected');links.delete(shop);return;}
    // Opened somewhere else, or a QR nobody scanned: stop, do not fight or loop.
-   if(code===DisconnectReason.connectionReplaced||(!state.creds.me&&code!==DisconnectReason.restartRequired)){set(shop,link,'disconnected');links.delete(shop);return;}
+   if(code===DisconnectReason.connectionReplaced||(!state.creds.account&&code!==DisconnectReason.restartRequired)){set(shop,link,'disconnected');links.delete(shop);return;}
    set(shop,link,'connecting');
    const delay=code===DisconnectReason.restartRequired?0:Math.min(60000,2000*2**link.tries++);
    setTimeout(()=>{if(links.get(shop)===link&&link.sock===sock)connect(shop).catch(e=>console.warn('reconnect failed',e.message));},delay);
@@ -47,7 +51,14 @@ async function start(shop,phone){
  let link=links.get(shop);
  if(link?.status==='connected')return view(link);
  // A try that failed half way leaves no socket behind: start again from nothing.
- if(!link||!link.sock||link.status==='disconnected'){links.delete(shop);try{link=await connect(shop);}catch(error){links.delete(shop);throw error;}await changed(link,20000);}
+ if(!link||!link.sock||link.status==='disconnected'){
+  const open=async()=>{links.delete(shop);try{link=await connect(shop);}catch(error){links.delete(shop);throw error;}await changed(link,20000);};
+  // A pairing that was started and never finished leaves half a login behind.
+  const {state}=await useDbAuth(shop);if(state.creds.me&&!state.creds.account)await dropAuth(shop);
+  await open();
+  // The stored login turned out to be dead and was removed: go again, for the new QR.
+  if(link.status==='disconnected')await open();
+ }
  else if(!link.qr)await changed(link,15000);
  // With one phone only, its own screen cannot be scanned: WhatsApp gives a code to type instead.
  if(phone&&!link.registered&&link.sock)return {status:'code',code:await link.sock.requestPairingCode(phone)};
